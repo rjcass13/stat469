@@ -1,0 +1,374 @@
+---
+title: "Company Growth"
+author: "Bracken Sant, Tyler Barlow, RJ Cass"
+format: 
+  beamer:
+    theme: Madrid
+    color-theme: dolphin
+    aspectratio: 169
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r init}
+suppressPackageStartupMessages(library('tidyverse'))
+suppressPackageStartupMessages(library('forecast'))
+suppressPackageStartupMessages(library('prophet'))
+suppressPackageStartupMessages(library('ggplot2'))
+suppressPackageStartupMessages(library('patchwork'))
+suppressPackageStartupMessages(library('knitr'))
+
+company <- vroom::vroom("CompanyGrowth.csv") %>%
+  mutate(Date = make_date(Year, Qrtr * 3 - 2, 1))
+
+train <- company %>% filter(Year <= 2024)
+```
+
+```{r linear_mod}
+lin_mod <- lm(
+  PctGrowth ~ Income + Production + Savings + Unemployment,
+  data = train
+)
+lin_fit_vals <- fitted.values(lin_mod)
+```
+
+```{r prophet_mod}
+prophet_df <- train %>%
+  rename(ds = Date, y = PctGrowth) %>%
+  select(ds, y, Income, Production, Savings, Unemployment)
+
+prophet_model <- prophet(
+  yearly.seasonality = 1,
+  weekly.seasonality = FALSE,
+  daily.seasonality = FALSE
+)
+prophet_model <- add_regressor(prophet_model, "Income")
+prophet_model <- add_regressor(prophet_model, "Production")
+prophet_model <- add_regressor(prophet_model, "Savings")
+prophet_model <- add_regressor(prophet_model, "Unemployment")
+prophet_model <- fit.prophet(prophet_model, prophet_df, seed = 469)
+proph_fit_vals <- predict(prophet_model, prophet_df)$yhat
+```
+
+```{r sarima_mod}
+XnoInt <- model.matrix(
+  ~ Income + Production + Savings + Unemployment,
+  data = train
+)[, -1]
+
+ts_data <- ts(train$PctGrowth, start = c(1976, 1), frequency = 4)
+sarima_mod <- auto.arima(y = ts_data, xreg = XnoInt)
+sarima_fit_vals <- as.numeric(fitted.values(sarima_mod))
+sarima_orders <- c(p = sarima_mod$arma[1], d = sarima_mod$arma[6], q = sarima_mod$arma[2],
+  P = sarima_mod$arma[3], D = sarima_mod$arma[7], Q = sarima_mod$arma[4], m = sarima_mod$arma[5])
+```
+
+```{r future_data}
+# Generate predicted covariates using SARIMA model
+income_forecast <- forecast(auto.arima(ts(train$Income, frequency = 4)), h = 4)
+production_forecast <- forecast(auto.arima(ts(train$Production, frequency = 4)), h = 4)
+savings_forecast <- forecast(auto.arima(ts(train$Savings, frequency = 4)), h = 4)
+unemployment_forecast <- forecast(auto.arima(ts(train$Unemployment, frequency = 4)), h = 4)
+# Combine 2025 predicted covariates into a test dataframe
+future <- tibble(
+  Date = make_date(2025, c(1, 4, 7, 10), 1),
+  Income = as.numeric(income_forecast$mean),
+  Production = as.numeric(production_forecast$mean),
+  Savings = as.numeric(savings_forecast$mean),
+  Unemployment = as.numeric(unemployment_forecast$mean)
+)
+```
+
+# Context/BLUP
+
+## Context
+
+::: {.columns}
+
+::: {.column width="50%"}
+### Current forecast model
+
+$$
+\begin{aligned}
+Growth = &\beta_0 + \beta_1 \text{Income} + \beta_2 \text{Production} + \\
+& \beta_3 \text{Savings} + \beta_4 \text{Unemployment} + \epsilon_i \\
+\epsilon_i \overset{iid}{\sim} &N(0, \sigma^2)
+\end{aligned}
+$$
+
+- Linear model, does not account for any 'date' features
+
+:::
+
+::: {.column width="50%"}
+### Uncaptured Trend Data
+
+```{r, fig.height = 2, fig.width = 3}
+ggplot(train, aes(x = Date, y = PctGrowth)) +
+  geom_point() + 
+  labs(y = 'Percent Growth')
+```
+
+- Note the apparent seasonal trends
+
+:::
+
+:::
+
+- We want to explore other models to see if we can generate better forecasts
+
+## Bottom Line Up Front
+
+We fit and compared 2 additional models which both account for time features/seasonality:
+
+- SARIMA model: SARIMA(`r sarima_orders[1]`, `r sarima_orders[2]`, `r sarima_orders[3]`)(`r sarima_orders[4]`, `r sarima_orders[5]`, `r sarima_orders[6]`)$_{`r sarima_orders[7]`}$
+
+    - Accounts for time trends in a 'nearest neighbor' and 'seasonal' context
+
+    - Accounts for correlation between 'nearest neighbors' and the residuals of 'nearest neighbors' (ie. yesteday impacts today more than 1 year ago impacts today)
+
+- Prophet model: $y(t) = g(t) + s(t) + h(t) + e(t)$
+
+    - g(t): General trend behavior 
+
+    - s(t): Seasonal behavior
+
+    - h(t): Holidays
+
+    - e(t): Error
+
+Given the performance of the models, we suggest using a SARIMA model moving forward for forecasting
+
+# Model Comparisons
+
+## Model Fits
+
+We fit each model on data from 2024 and before
+
+::: {.columns}
+
+::: {.column width="66%"}
+### Autocorrelation Plots
+
+```{r acf, fig.height = 2, fig.width = 4}
+acf1 <- forecast::ggAcf(residuals(lin_mod), lag.max = 24) +
+    ggtitle("Linear") + 
+    labs(x = NULL, color = NULL)
+acf2 <- forecast::ggAcf(train$PctGrowth - proph_fit_vals, lag.max = 24) +
+    ggtitle("Prophet") + 
+    labs(x = 'Lag', y = NULL, color = NULL)
+acf3 <- forecast::ggAcf(as.numeric(residuals(sarima_mod)), lag.max = 24) +
+    ggtitle("ARIMA") + 
+    labs(x = NULL, y = NULL, color = NULL)
+acf1 + acf2 + acf3
+```
+
+:::
+
+::: {.column width="34%"}
+### Model Residuals
+
+```{r resids, fig.height = 2, fig.width = 2}
+resids_df <- data.frame(
+    Linear = residuals(lin_mod),
+    SARIMA = as.numeric(residuals(sarima_mod)),
+    Prophet = train$PctGrowth - proph_fit_vals
+) %>% 
+    pivot_longer(
+        cols = everything(),
+        names_to = "Model",
+        values_to = "Residual"
+    ) %>%
+    mutate(Model = factor(Model, levels = c("Linear", "SARIMA", "Prophet")))
+
+ggplot(resids_df, aes(x = Residual, y = after_stat(density), fill = Model)) +
+  geom_histogram(bins = 30, color = "white", show.legend = FALSE) +
+  facet_grid(Model ~ .) + 
+  labs(
+    title = NULL,
+    x = "Residual Value",
+    y = "Density"
+  ) +
+  theme_minimal()
+```
+
+:::
+
+:::
+
+- Residuals from each model are fairly similar, Linear model indicates much more lag behavior
+
+## Cross-Validation
+
+We performed a rolling cross-validation where we we fit the model on increasing ranges of years to see how model fit changes.
+
+::: {.columns}
+
+::: {.column width="34%"}
+
+- The Linear model consistently has the highest RMSE and MAE
+
+- The SARIMA model consistently has the lowest RMSE and MAE, though the SARIMA abd Prophet perform very similarly
+
+:::
+
+::: {.column width="66%"}
+
+```{r cv}
+cv_predictions <- list()
+for (test_year in 2023:2025) {
+  cv_train <- company %>% filter(Year < test_year)
+  cv_test <- if (test_year == 2025) future else company %>% filter(Year == test_year)
+
+  cv_linear <- lm(
+    PctGrowth ~ Income + Production + Savings + Unemployment, data = cv_train
+  )
+
+  cv_prophet <- prophet(
+    yearly.seasonality = 1, weekly.seasonality = FALSE, daily.seasonality = FALSE
+  )
+  cv_prophet <- add_regressor(cv_prophet, "Income")
+  cv_prophet <- add_regressor(cv_prophet, "Production")
+  cv_prophet <- add_regressor(cv_prophet, "Savings")
+  cv_prophet <- add_regressor(cv_prophet, "Unemployment")
+  cv_prophet <- fit.prophet(
+    cv_prophet,
+    cv_train %>% select(ds = Date, y = PctGrowth, Income, Production, Savings, Unemployment),
+    seed = 469
+  )
+
+  cv_X <- model.matrix(
+    ~ Income + Production + Savings + Unemployment, data = cv_train
+  )[, -1]
+  cv_future_X <- model.matrix(
+    ~ Income + Production + Savings + Unemployment, data = cv_test
+  )[, -1]
+  cv_arima <- auto.arima(
+    ts(cv_train$PctGrowth, start = c(1976, 1), frequency = 4), xreg = cv_X
+  )
+
+  cv_predictions[[as.character(test_year)]] <- tibble(
+    Year = test_year, Date = cv_test$Date,
+    X = if (test_year == 2025) "Forecast" else "Observed",
+    Linear = as.numeric(predict(cv_linear, newdata = cv_test)),
+    Prophet = predict(cv_prophet, cv_test %>% rename(ds = Date))$yhat,
+    SARIMA = as.numeric(forecast(cv_arima, xreg = cv_future_X)$mean)
+  ) %>%
+    left_join(company %>% select(Date, Actual = PctGrowth), by = "Date")
+}
+
+cv_predictions <- bind_rows(cv_predictions)
+cv_accuracy <- cv_predictions %>%
+    pivot_longer(c(Linear, Prophet, SARIMA), names_to = "Model", values_to = "Prediction") %>%
+    filter(!is.na(Actual)) %>%
+    group_by(Year, X, Model) %>%
+    summarize(
+        N = n(), 
+        RMSE = round(sqrt(mean((Actual - Prediction)^2)), 3),
+        MAE = round(mean(abs(Actual - Prediction)), 3), 
+        .groups = "drop"
+    )
+kable(cv_accuracy)
+```
+
+:::
+
+:::
+
+## Predictions
+
+We generated predicted covariates for 2025 by feeding the covariate data from before 2025 into indiviudal SARIMA models. We then had each model make Growth predictions using that data. 
+
+::: {.columns}
+
+::: {.column width="34%"}
+
+- The Linear model has the highest predictions for growth
+
+- Given how similar the SARIMA and Prophet models are, this likely indicates over-estimation from the Linear model
+
+:::
+
+::: {.column width="66%"}
+
+```{r preds_2025, fig.height = 2, fig.width = 4}
+# Generate the predictions for each model
+lin_preds <- predict(lin_mod, newdata = future)
+prophet_future <- future %>% rename(ds = Date)
+proph_preds <- predict(prophet_model, prophet_future)
+
+future_X <- model.matrix(
+  ~ Income + Production + Savings + Unemployment,
+  data = future
+)[, -1]
+sarima_preds <- forecast(sarima_mod, xreg = future_X)
+
+predictions <- tibble(
+  Date = future$Date,
+  Linear = as.numeric(lin_preds),
+  Prophet = proph_preds$yhat,
+  SARIMA = as.numeric(sarima_preds$mean)
+) %>%
+  left_join(company %>% select(Date, Actual = PctGrowth), by = "Date")
+
+forecast_data <- predictions %>%
+  pivot_longer(
+    c(Linear, Prophet, SARIMA),
+    names_to = "Model",
+    values_to = "Prediction"
+  )
+
+ggplot(train %>% filter(Year >= 2022), aes(x = Date, y = PctGrowth)) +
+    geom_point() +
+    geom_line(data = forecast_data, aes(y = Prediction, color = Model)) +
+    geom_point(data = forecast_data, aes(y = Prediction, color = Model)) +
+    geom_point(data = predictions, aes(y = Actual), na.rm = TRUE) +
+    scale_color_manual(
+        values = c(Linear = "red", Prophet = "blue", SARIMA = "green")
+    ) + 
+    labs(title = 'Future Predictions', x = 'Date', y = 'Percent Growth')
+```
+
+:::
+
+:::
+
+# Covariate Effects
+
+## Covariate Effects
+
+Using the SARIMA model we calculated the following estimates of each covariate effect
+
+```{r coefs}
+coefs <- round(summary(sarima_mod)$coef, 3)
+se <- sqrt(diag(vcov(sarima_mod)))
+lwr <- round(coefs - qnorm(.975) * se, 3)
+upr <- round(coefs + qnorm(.975) * se, 3)
+
+coef_df <- data.frame(
+    Variable = c('Income', 'Production', 'Savings', 'Unemployment'), 
+    Estimate = coefs[4:7],
+    LowerBound = lwr[4:7],
+    UpperBound = upr[4:7]
+)
+row.names(coef_df) <- NULL
+kable(coef_df)
+```
+
+- Positive Estimates: as Income or Production increase, we expect the Percent Growth to also increase. 
+
+- Negative Estimates: as Savings or Unemployment increases, the Percent Growth is expected to decrease.
+
+# Conclusion
+
+## 
+
+We compared 2 models that account for time patterns (SARIMA and Prophet) to our existing linear model
+
+- The time-based models performed better in prediction
+
+- The SARIMA model performed best of the 3 in almost all metrics
+
+- Using the SARIMA model, we found that Income and Productivity have a positive effect on Company Growth, while Savings and Unemployment have a negative effect on Company Growth

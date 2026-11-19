@@ -1,0 +1,219 @@
+---
+title: "Food Expenditure Analysis"
+author: "Bracken Sant, RJ Cass, and Tyler Barlow"
+date: today
+date-format: "MMMM D, YYYY"
+format:
+  pdf:
+    documentclass: article
+    geometry: margin=0.6in
+    fontsize: 10pt
+    number-sections: true
+    toc: false
+    fig-pos: 'H'
+    keep-tex: false
+execute:
+  echo: false
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    dev: cairo_pdf
+    fig.align: center
+---
+
+```{r init}
+suppressPackageStartupMessages(library("car"))
+suppressPackageStartupMessages(library("ggplot2"))
+suppressPackageStartupMessages(library("gamlss"))
+suppressPackageStartupMessages(library("patchwork"))
+suppressPackageStartupMessages(library("dplyr"))
+suppressPackageStartupMessages(library("knitr"))
+
+dat <- read.table("FoodExpenses.txt", header=TRUE)
+```
+
+
+```{r}
+lm_mod <- lm(EatingOut ~ Income, data=dat)
+gam_mod <- gamlss(formula=EatingOut ~ Income, sigma.formula=~Income, data=dat, control = gamlss.control(trace = FALSE))
+```
+
+
+# Introduction
+
+The National Restaurant Association (NRA) wants investigate how customers eating out behavior is influenced by their income levels. This relationship has implications for projections of food demand and restauarant ownership as a viable career as incomes grow or as countries develop and become wealthier. To this end, we are working with a provided dataset of Annual Incomes and Weekly Eating Out Expenditure to identify the relationship that exists. 
+
+```{r tbl-table_1}
+#| tbl-cap: "Summary of provided dataset"
+
+dat_tbl <- data.frame(
+  Variable = c("Income (Thousands of $)", "EatingOut"),
+  Mean = round(c(mean(dat$Income), mean(dat$EatingOut)), 2),
+  SD = round(c(sd(dat$Income), sd(dat$EatingOut)), 2),
+  Min = c(min(dat$Income), min(dat$EatingOut)),
+  Max = c(max(dat$Income), max(dat$EatingOut))
+)
+kable(dat_tbl)
+```
+
+If restaurant food is a "normal" good, one would expect consumption (as measured by spending) to increase as income increases. The relationship between these two variables in the dataset is shown in @fig-data_eda. As expected, as annual income increases, weekly eating out spending increases. However, the variance of the weekly eating out spending also increases. 
+
+```{r fig-data_eda}
+#| fig-cap: "Plots showing the data structure. Not that the variance of weekly eating out spending increases as annual income increases"
+
+df_sd <- dat %>%
+  group_by(Income) %>%
+  summarise(SD = sd(EatingOut))
+df_sd <- na.omit(df_sd)
+
+p1 <- ggplot(dat, aes(x = Income, y = EatingOut)) + 
+  geom_point() +
+  labs(
+    title = "Income vs. EatingOut",
+    x = "Income",
+    y = "Eating Out"
+  )
+
+p2 <- ggplot(df_sd, aes(x = Income, y = SD)) + 
+  geom_point() +
+  labs(
+    title = "Income vs. SD(EatingOut)",
+    x = "Income",
+    y = "Std. Dev. of Eating Out"
+  )
+
+p1+p2
+```
+
+# Model
+
+The initial approach most would consider in this scenario is to fit a standard linear model. However, a standard linear model is unable to account for the increasing variance as Income increases. This is demonstrated in @fig-lm_fit where we see that the prediciton interval is too large for low values of income, and too small for large values of Income.
+
+```{r fig-lm_fit}
+#| fig-cap: "Fit of the Linear Model. Note the constant interval width as annual income increases which is too large for low incomes and too small for high incomes. "
+preds <- predict(lm_mod, interval = "prediction", level = 0.95)
+
+# 3. Bind predictions back to the original dataframe
+plot_dt <- cbind(dat, preds)
+
+ggplot() +
+  # Original data points (explicitly mapped)
+  geom_point(data = dat, aes(x = Income, y = EatingOut), alpha = 0.5) + 
+  # 95% Interval Ribbon
+  geom_ribbon(data = plot_dt, aes(x = Income, ymin = lwr, ymax = upr), fill = "blue", alpha = 0.15) +
+  # Predicted Mu Line
+  geom_line(data = plot_dt, aes(x = Income, y = fit), color = "blue", size = 1) +
+  labs(
+    title = "Linear Model Predictions",
+    x = "Income",
+    y = "Eating Out"
+  ) +
+  theme_minimal()
+```
+
+To correctly account for the changing variance, we fit a GAMLSS model of the following form: 
+
+$$
+\begin{aligned}
+EatingOut_i &\sim N(\mu_i, \sigma^2_i) \\
+\mu_i &= \beta_0 + \beta_1 Income_i \\
+\sigma_i &= (e^{\theta_0 + \theta_1 Income_i})
+\end{aligned}
+$$
+This model follows the typical linear model structure on the mean, but allows for changing variance as Income changes. The fit from this model is demonstrated in @fig-gamlss_fit. As demonstrated, this model allows for increasing variance as Income increases, correctly model the heteroskedasticity of the dataset. 
+
+```{r fig-gamlss_fit}
+#| fig-cap: "Fit of the GAMLSS model. Note the increasing interval width as annual income increases."
+pred_mu <- predict(gam_mod, newdata = dat, what = "mu", type = "response")
+pred_se <- predict(gam_mod, newdata = dat, what = "sigma", type = "response")
+
+plot_dt <- data.frame(
+  Income = dat$Income, 
+  fit    = pred_mu, 
+  lwr    = pred_mu - 1.96 * pred_se, 
+  upr    = pred_mu + 1.96 * pred_se
+)
+
+ggplot() +
+  # Original data points (explicitly mapped)
+  geom_point(data = dat, aes(x = Income, y = EatingOut), alpha = 0.5) + 
+  # 95% Interval Ribbon
+  geom_ribbon(data = plot_dt, aes(x = Income, ymin = lwr, ymax = upr), fill = "blue", alpha = 0.15) +
+  # Predicted Mu Line
+  geom_line(data = plot_dt, aes(x = Income, y = fit), color = "blue", size = 1) +
+  labs(
+    title = "GAMLSS Model Predictions",
+    x = "Income",
+    y = "Eating Out"
+  ) +
+  theme_minimal()
+```
+
+The estimated value for each parameter is provided in @tbl-gamlss_coefs. The estimated $\beta_1 = .443$ means that as annual income increases by \$1,000, the expected weekly eating out expenditure increases by \$.443. The estimated $\theta_1 = 0.14$ means that as Income increases by \$1,000, the variance in the expected weekly eating out expenditure increases by $e^{.014}$.
+
+```{r tbl-gamlss_coefs}
+#| tbl-cap: "Estimated parameters for the GAMLSS model."
+
+# Get the estimates from summary. the capture.output thing makes it so it doesn't output the summary itself
+ignore_me_var <- capture.output(s <- summary(gam_mod))
+coefs <- as.data.frame(s)
+coefs$Term <- c("$\\beta_0$", "$\\beta_1$", "$\\theta_0$", "$\\theta_1$")
+rownames(coefs) <- NULL
+coefs <- coefs[, c("Term", "Estimate", "Std. Error", "t value", "Pr(>|t|)")]
+coefs <- coefs %>% 
+  mutate(across(2:4, round, digits = 3))
+
+beta_1_lwr <- round(coefs[2, "Estimate"] - 1.96 * coefs[2, "Std. Error"], 3)
+beta_1_upr <- round(coefs[2, "Estimate"] + 1.96 * coefs[2, "Std. Error"], 3)
+kable(coefs)
+```
+
+# Results
+
+One of the questions of interest from the NRA is whether this economy is a "healthy" restaurant economy, identified by an increase of spending of \$0.50 per week for each \$1000 increase in income (ie. the $\beta_1$ value). In this case, using the values provided in @tbl-gamlss_coefs, we estimate a 95% confidence interval for $\beta_1$ of (`r beta_1_lwr`, `r beta_1_upr`). Because this interval does not include 0.5, we conclude that this is not a health restaurant economy. 
+
+
+# STILL NEED TO COMPLETE
+
+* Advisers are expecting incomes to generally shift upward in time (income generally increases by 3-4% each year). Make sure you provide some predictions on what an upward shift in income over the next 5 years or so could do to food expenditures (including the variance not just the amount spend on EatingOut)
+
+##### There's no real time thing in the data so I think it would be better to just use the percentage increases that are described here (3-4%). 
+
+* Validate the model for its trustworthiness, do some k-fold stuff, can do a density plot for rmse and compare its mean to sd of eating out. 
+
+##### Cross Validation
+
+```{r message=FALSE}
+### K-Fold Cross Validation
+
+# set.seed(469)
+
+# kfold <- function(data, k) {
+#   n <- nrow(data)
+#   folds <- sample(cut(seq(1, n), breaks = k, labels = FALSE))
+#   return(folds)
+# }
+
+# folds_25 <- kfold(dat, 25)
+
+# cv_rmse <- function(fold_num, data, folds) {
+#   train <- data[folds != fold_num, ]
+#   test <- data[folds == fold_num, ]
+
+#   fit <- gamlss(formula = Visits ~ Budget + AdType, data = train,
+#        sigma.formula = ~Budget + AdType,
+#        control = gamlss.control(trace = FALSE))
+#    preds <- predict(fit, newdata = test, data = train, what = "mu", type = "response")
+
+#   sqrt(mean((test$Visits - preds)^2))
+# }
+
+# rmses <- sapply(1:25, cv_rmse, data = dat, folds = folds_25)
+
+# ### Histogram of RMSEs
+# ggplot(data.frame(rmses), aes(x = rmses)) +
+#   geom_histogram(bins = 10, color = "black", fill = "lightblue") +
+#   labs(title = "Histogram of RMSEs (k=25)", x = "RMSE", y = "Count") +
+#   theme_minimal()
+```

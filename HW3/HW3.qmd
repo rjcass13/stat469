@@ -1,0 +1,216 @@
+---
+title: HW3
+author: RJ Cass
+format: pdf
+---
+
+```{r init}
+suppressPackageStartupMessages(library("ggplot2"))
+suppressPackageStartupMessages(library("lubridate"))
+suppressPackageStartupMessages(library("forecast"))
+suppressPackageStartupMessages(library("patchwork"))
+suppressPackageStartupMessages(library("dplyr"))
+suppressPackageStartupMessages(library("splines"))
+suppressPackageStartupMessages(library("prophet"))
+suppressPackageStartupMessages(library("forecast"))
+dt <- vroom::vroom("YoutubeViews.csv")
+dt$Date <- mdy(dt$Date)
+```
+
+# HW 3.1
+
+### 1
+
+```{r hw1_q1}
+ggplot(data = dt, aes(x = Date, y = log(MinutesViewed))) + 
+    geom_point()
+```
+
+### 2
+
+```{r hw1_q2}
+p1 <- ggAcf(x=dt$MinutesViewed, lag.max = 30) + 
+  theme_minimal() + 
+  labs(title = "Lag: 30")
+p2 <- ggAcf(x=dt$MinutesViewed, lag.max = 365*3) + 
+  theme_minimal() + 
+  labs(title = "Lag: 365*3")
+p1+p2
+```
+
+### 3
+
+```{r hw1_q3}
+dt %>% mutate(Month=month(Date, label = TRUE)) %>%
+    group_by(Month) %>%
+    summarize(AvgViews=mean(log(MinutesViewed))) %>%
+    ggplot(aes(x = Month, y = AvgViews)) + 
+    geom_bar(stat="identity")
+```
+
+# HW 3.2
+
+### 1
+
+```{r hw2_q1}
+dt_feat <- dt %>%
+  mutate(DOW = wday(Date, label = TRUE),
+  Month = month(Date, label = TRUE), 
+  Year = year(Date),
+  NumericDate = decimal_date(Date),
+  #sineX = sin(Px-5)
+  )
+head(dt_feat, 10)
+```
+
+### 2
+
+```{r hw2_q2}
+mod_feat <- lm(log(MinutesViewed) ~ DOW + Month + NumericDate, data = dt_feat)
+dt_feat$mod_feat_preds <- fitted.values(mod_feat)
+ggplot(data = dt_feat, aes(x = Date, y = log(MinutesViewed))) + 
+    geom_point(aes(color = "Actual")) + 
+    geom_line(aes(y = mod_feat_preds, col = 'Linear'), alpha = .75) +
+    scale_color_manual(values = c(
+      "Actual" = "black", 
+      "Linear" = "red"))
+```
+
+### 3
+
+```{r hw2_q3}
+cub_spl_mod <- lm(log(MinutesViewed) ~ DOW + Month + 
+  bs(NumericDate, knots = c(2019, 2021, 2023), degree = 5), data = dt_feat)
+dt_feat$mod_spl_preds <- fitted.values(cub_spl_mod)
+ggplot(data = dt_feat, aes(x = Date, y = log(MinutesViewed))) + 
+    geom_point(aes(color = "Actual")) + 
+    geom_line(aes(y = mod_feat_preds, col = 'Linear'), alpha = .75) +
+    geom_line(aes(y = mod_spl_preds, col = 'Spline'), alpha = .75) + 
+    scale_color_manual(values = c(
+      "Actual" = "black", 
+      "Linear" = "red",
+      "Spline" = "blue"))
+```
+
+### 4
+
+```{r hw2_q4}
+prophet_df <- dt %>%
+  rename(ds=Date) %>%
+  mutate(y=log(MinutesViewed)) %>%
+  select(ds,y)
+prophet_model <- prophet(prophet_df)
+prophet_df$y_hat <- predict(prophet_model) %>% pull(yhat)
+
+ggplot() + 
+    geom_point(data = dt_feat, aes(x = Date, y = log(MinutesViewed), color = "Actual")) + 
+    geom_line(data = dt_feat, aes(x = Date, y = mod_feat_preds, col = 'Linear'), alpha = .75) +
+    geom_line(data = dt_feat, aes(x = Date, y = mod_spl_preds, col = 'Spline'), alpha = .75) + 
+    geom_line(data = prophet_df, aes(x = ds, y=y_hat, col = 'Prophet'), alpha = 0.75) + 
+    scale_color_manual(values = c(
+      "Actual" = "black", 
+      "Linear" = "red",
+      "Spline" = "blue", 
+      "Prophet" = "green"))
+```
+
+# HW 3.3
+
+### 1
+
+```{r hw3_q1_1}
+lm_resids <- summary(cub_spl_mod)$residuals
+prophet_resids <- prophet_df$y - prophet_df$y_hat
+p1 <- ggplot(data = NULL, aes(x = dt_feat$mod_spl_preds, y = lm_resids)) + 
+  geom_point() + 
+  labs(
+    title = "My LM", 
+    x = "Fitted",
+    y = "Residuals"
+  )
+p2 <- ggplot(data = NULL, aes(x = prophet_df$y_hat, y = prophet_resids)) + 
+  geom_point() + 
+  labs(
+    title = "Prophet", 
+    x = "Fitted",
+    y = "Residuals"
+  )
+
+p1 + p2
+```
+
+```{r hw3_q1_2}
+p1 <- ggAcf(lm_resids, lag.max = 1100) + 
+  labs(title = "My LM", x = "Lag", y = "ACF") +
+  theme_minimal()
+
+p2 <- ggAcf(prophet_resids, lag.max = 1100) + 
+  labs(title = "Prophet", x = "Lag", y = "ACF") +
+  theme_minimal()
+
+p1 + p2
+```
+
+```{r hw3_q1_3}
+p1 <- ggplot(data = NULL, aes(x = MASS::stdres(cub_spl_mod))) + 
+  geom_histogram(bins = 30) + 
+  labs(
+    title = "My LM"
+  )
+p2 <- ggplot(data = NULL, aes(x = prophet_resids)) + 
+  geom_histogram(bins = 30) + 
+  labs(
+    title = "Prophet"
+  )
+
+p1 + p2
+```
+
+### 2
+
+```{r hw3_q2}
+# Cross Validation
+
+
+```
+
+# HW 3.4
+
+### 1
+
+```{r example_funcs}
+## Define the X matrix you are using BUT NO INTERCEPT1
+X_noInt <- model.matrix(log(MinutesViewed)~DOW+Month+Year, data=dt_feat)[,-1]
+## Define response as time series object with a frequency4
+ts_data <- ts(data=log(dt_feat$MinutesViewed),frequency=30) #where S is a season length6
+
+## Fit a model that will automatically pick p,d,q,P,D,Q for you8
+## THIS COULD TAKE A WHILE9
+arima_model <- auto.arima(y=ts_data,xreg=X_noInt)
+summary(arima_model)
+coef(arima_model)
+```
+
+```{r}
+arima_preds <- fitted.values(arima_model)
+arima_resids <- resid(arima_model)
+
+p1 <- ggplot(data = NULL, aes(x = arima_preds, y = arima_resids)) + 
+  geom_point() + 
+  labs(
+    title = "ARIMA Model", 
+    x = "Fitted",
+    y = "Residuals"
+  )
+p2 <- ggAcf(arima_resids, lag.max = 1100) + 
+  labs(title = "ARIMA Model", x = "Lag", y = "ACF") +
+  theme_minimal()
+
+p3 <- ggplot(data = NULL, aes(x = arima_resids)) + 
+  geom_histogram(bins = 30) + 
+  labs(
+    title = "Arima Resids"
+  )
+
+p1+p2+p3
+```
