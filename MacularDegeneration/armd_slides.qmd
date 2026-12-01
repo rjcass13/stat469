@@ -1,0 +1,439 @@
+---
+title: "Interferon-α and Vision Loss in ARMD"
+subtitle: "Longitudinal analysis for StatWise Analytics"
+author: "Bracken Sant, Tyler Barlow, RJ Cass"
+date: today
+format:
+  revealjs:
+    theme: simple
+    width: 1280
+    height: 720
+    slide-number: true
+    embed-resources: true
+    transition: none
+    fig-align: center
+    smaller: true
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r init}
+suppressPackageStartupMessages({
+  library(tidyverse); library(nlme); library(multcomp)
+  library(patchwork); library(knitr)
+})
+
+armd <- read.table("ARMD.txt", header = TRUE) %>%
+  mutate(Group = factor(Trt, 0:1, c("Placebo", "Interferon-α")),
+         Change = Vision - Baseline)
+
+cols <- c("Placebo" = "#D55E00", "Interferon-α" = "#0072B2")
+theme_set(theme_minimal(base_size = 18))
+f1 <- function(x, k = 1) formatC(x, format = "f", digits = k)
+pv <- function(p) if (p < 0.001) "< 0.001" else paste("=", f1(p, 3))
+n_trt <- sum(armd$Trt == 1) / 4
+n_pla <- sum(armd$Trt == 0) / 4
+weeks <- c(4, 12, 24, 52)
+```
+
+```{r models}
+# Independent model, used to show the correlation from data
+ind_mod <- lm(Vision ~ Baseline + Time * Trt, data = armd)
+
+# Final model
+mod <- gls(Vision ~ Baseline + Time * Trt, data = armd,
+           correlation = corSymm(form = ~ 1 | Subject), method = "ML")
+R_hat <- corMatrix(mod$modelStruct$corStruct)[[1]]
+
+# LRT for the Week x Treatment interaction (Long_Inference lecture)
+no_int <- update(mod, . ~ Baseline + Time + Trt)
+lrt <- anova(no_int, mod)
+
+b <- coef(mod)
+ci <- confint(mod)
+
+# General linear hypotheses (Long_Inference lecture), one glht per question
+# Q3: treated slope b2 + b4 = 0.  Q4: week-52 difference b3 + 52*b4 = 0
+gl_slope <- glht(mod, linfct = matrix(c(0, 0, 1, 0, 1), nrow = 1))
+gl_wk52  <- glht(mod, linfct = matrix(c(0, 0, 0, 1, 52), nrow = 1))
+gl_ci <- rbind(trt_slope = confint(gl_slope)$confint[1, ],
+               wk52      = confint(gl_wk52)$confint[1, ])
+gl_p <- c(trt_slope = summary(gl_slope)$test$pvalues[1],
+          wk52      = summary(gl_wk52)$test$pvalues[1])
+
+tt <- summary(mod)$tTable
+p_int <- tt["Time:Trt", "p-value"]
+p_trt <- tt["Trt", "p-value"]
+pct_slower <- 100 * b["Time:Trt"] / -b["Time"]
+
+r_norm <- resid(mod, type = "normalized")
+ks_p <- suppressWarnings(ks.test(r_norm, "pnorm")$p.value)
+pseudo_r2 <- cor(fitted(mod), armd$Vision)^2
+```
+
+## Outline
+
+### Randomized trial of interferon-α as a treatment for age-related macular degeneration
+
+- `r n_trt + n_pla` patients: `r n_trt` on treatment and `r n_pla` on placebo 
+
+- Response variable "Vision": number of letters read correctly on a chart, measured at baseline and weeks 4, 12, 24, and 52
+
+- We cover the data, our model, and the following two questions about the treatment effect
+
+  1. Does interferon-α stop vision loss over time?
+
+  2. If not, how much does interferon-α slow degeneration relative to no treatment?
+
+
+## Initial Findings
+
+### Both groups lose vision; placebo loses faster
+
+```{r eda-spaghetti}
+#| fig-width: 12
+#| fig-height: 5.6
+base_rows <- armd %>% distinct(Subject, Group, Baseline) %>%
+  mutate(Time = 0, Change = 0)
+traj <- bind_rows(base_rows, armd)
+means <- traj %>% group_by(Group, Time) %>%
+  summarise(m = mean(Change), se = sd(Change) / sqrt(n()), .groups = "drop")
+
+p1 <- ggplot(traj, aes(Time, Change, group = Subject, colour = Group)) +
+  geom_line(alpha = 0.25) +
+  geom_line(data = means, aes(Time, m, group = Group), linewidth = 1.6) +
+  facet_wrap(~ Group) +
+  scale_colour_manual(values = cols, guide = "none") +
+  scale_x_continuous(breaks = c(0, weeks)) +
+  labs(x = "Week", y = "Change from baseline (letters)")
+
+p2 <- ggplot(means, aes(Time, m, colour = Group)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_errorbar(aes(ymin = m - 2 * se, ymax = m + 2 * se), width = 1.5) +
+  geom_line(linewidth = 1.2) + geom_point(size = 3) +
+  scale_colour_manual(values = cols) +
+  scale_x_continuous(breaks = c(0, weeks)) +
+  labs(x = "Week", y = "Mean change (±2 SE)", colour = NULL) +
+  theme(legend.position = "bottom")
+
+p1 + p2 + plot_layout(widths = c(2, 1))
+```
+
+::: notes
+**Bracken.**  Each thin line is one patient's change from baseline; the
+thick line is the group mean. Both groups lose letters over the year, but
+the placebo group drops about `r f1(-filter(means, Group == "Placebo", Time == 52)$m)` letters by week 52, versus about `r f1(-filter(means, Group != "Placebo", Time == 52)$m)` on interferon. The decline looks roughly linear in weeks, and the gap opens up over time.
+:::
+
+## Initial Findings
+
+### Baseline matters; visits are correlated
+
+```{r eda-corr}
+#| fig-width: 12
+#| fig-height: 5.4
+corr_long <- function(M, title) {
+  dimnames(M) <- list(paste("Wk", weeks), paste("Wk", weeks))
+  as.data.frame(as.table(M)) %>%
+    ggplot(aes(Var1, fct_rev(Var2), fill = Freq)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = f1(Freq, 2)), size = 6) +
+    scale_fill_gradient2(limits = c(-1, 1), low = "#D55E00",
+                         high = "#0072B2", guide = "none") +
+    labs(x = NULL, y = NULL, title = title) +
+    theme(panel.grid = element_blank(),
+          plot.title = element_text(size = 17))
+}
+ind_res <- matrix(resid(ind_mod), ncol = 4, byrow = TRUE)
+
+p3 <- ggplot(filter(armd, Time == 52), aes(Baseline, Vision, colour = Group)) +
+  geom_point(size = 3, alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, formula = y ~ x) +
+  scale_colour_manual(values = cols) +
+  labs(y = "Vision at week 52", colour = NULL, title = "Baseline vs. week 52") +
+  theme(legend.position = "bottom", plot.title = element_text(size = 17))
+
+p3 + corr_long(cor(ind_res), "Residual correlation, independent model") +
+  plot_layout(widths = c(1, 1.1))
+```
+
+- Higher baseline → higher later vision, roughly linear → **adjust for baseline**
+- Residuals from the same patient are correlated (up to `r f1(max(cor(ind_res)[upper.tri(diag(4))]), 2)`) → **need a longitudinal model**
+
+::: notes
+**Bracken.** Two more patterns shape the model. Left: baseline vision
+strongly and linearly predicts week-52 vision, so we adjust for it.
+Right: if we fit an ordinary regression and check its residuals, visits from
+the same patient are correlated, strongest between adjacent visits. Ordinary
+regression assumes independence, so its standard errors would be wrong.
+That's why we need a correlated model. Tyler will walk through it.
+:::
+
+## Modeling
+
+### The Model Fit
+
+$$
+\text{Vision}_{it} = \beta_0 + \beta_1\,\text{Baseline}_i + \beta_2\,\text{Week}_t
++ \beta_3\,\text{Trt}_i + \beta_4\,(\text{Week}_t \times \text{Trt}_i) + \varepsilon_{it}
+$$
+
+$$
+\mathbf y \sim \text{MVN}\!\left(\mathbf X\boldsymbol\beta,\ \sigma^2\mathbf B\right),
+\qquad \mathbf B = \text{block-diag}(\mathbf R, \dots, \mathbf R),
+\qquad \mathbf R = \begin{pmatrix}
+1 & \rho_{12} & \rho_{13} & \rho_{14}\\
+ & 1 & \rho_{23} & \rho_{24}\\
+ & & 1 & \rho_{34}\\
+ & & & 1
+\end{pmatrix}
+$$
+
+| Term | Meaning |
+|:--|:--|
+| $\beta_1$ | Letters at follow-up per extra letter at baseline |
+| $\beta_2$ | **Placebo** change per week (rate of vision loss) |
+| $\beta_3$ | Treatment difference at week 0 (≈ 0 if randomization worked) |
+| $\beta_4$ | **Extra** weekly change on interferon-α → treated slope is $\beta_2 + \beta_4$ |
+| $\rho_{jk}$ | 6 correlations between a patient's visits; 0 between patients |
+| $\sigma^2$ | Residual variance |
+
+: {tbl-colwidths="[15,85]"}
+
+::: notes
+**Tyler.** Our model is a linear regression with correlated errors, fit by
+maximum likelihood with gls. The mean has five terms: intercept, baseline
+vision, week, treatment, and a week-by-treatment interaction. The
+interaction is the key term: beta-two is how fast placebo patients lose
+vision, and beta-four is how much that slope changes on interferon.
+The errors are multivariate normal with a block-diagonal correlation matrix:
+each patient's four visits share a 4-by-4 correlation block R with six
+correlations, and patients are independent of each other. Sigma-squared is the
+residual variance.
+:::
+
+## Modeling
+
+### Estimated correlation; interaction test
+
+:::: {.columns}
+::: {.column width="52%"}
+```{r r-hat}
+#| fig-width: 6
+#| fig-height: 5
+corr_long(R_hat, "Estimated R (within a patient)")
+```
+:::
+::: {.column width="48%"}
+- $\widehat{\sigma}$ = **`r f1(sigma(mod), 2)`** letters
+- Nearby visits correlate most; far-apart visits less
+
+<br>
+
+**Likelihood-ratio test**, with vs. without Week × Trt:
+
+$\chi^2_1$ = `r f1(lrt$L.Ratio[2], 2)`, p `r pv(lrt[["p-value"]][2])`
+
+→ keep the interaction: the treatment changes the **rate** of loss
+:::
+::::
+
+::: notes
+**Tyler.** Here are the fitted correlation parameters. Visits close in time
+are most correlated, and correlation fades as visits get farther apart.
+The residual standard deviation is about `r f1(sigma(mod), 1)` letters.
+To check that the week-by-treatment interaction belongs in the model, we
+compared the model with and without it using a likelihood-ratio test. The
+p-value is `r pv(lrt[["p-value"]][2])`, so we keep it: interferon changes how
+fast vision declines.
+:::
+
+## Modeling
+
+### Checking the assumptions
+
+```{r validation}
+#| fig-width: 12
+#| fig-height: 5.6
+dec_res <- matrix(r_norm, ncol = 4, byrow = TRUE)
+vd <- tibble(fit = fitted(mod), r = r_norm)
+
+# Added-variable plot for Baseline
+av <- tibble(
+  x = resid(lm(Baseline ~ Time * Trt, data = armd)),
+  y = resid(lm(Vision ~ Time * Trt, data = armd))
+)
+p_lin <- ggplot(av, aes(x, y)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "#0072B2") +
+  labs(x = "Baseline | others", y = "Vision | others",
+       title = "L: added-variable plot (Baseline)")
+p_ind <- corr_long(cor(dec_res), "I: decorrelated residuals")
+p_nor <- ggplot(vd, aes(r)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20,
+                 fill = "grey70", colour = "white") +
+  stat_function(fun = dnorm, colour = "#0072B2", linewidth = 1.2) +
+  labs(x = "Decorrelated residual", y = NULL, title = "N: normal")
+p_eq <- ggplot(vd, aes(fit, r)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_point(alpha = 0.5) +
+  labs(x = "Fitted vision", y = "Decorrelated residual",
+       title = "E: equal variance")
+(p_lin | p_ind) / (p_nor | p_eq) &
+  theme(plot.title = element_text(size = 17), text = element_text(size = 14))
+```
+
+All four hold: linear trends, decorrelated residual correlations small
+(≤ `r f1(max(abs(cor(dec_res)[upper.tri(diag(4))])), 2)`), KS p = `r f1(ks_p, 2)`,
+no fan shape. Pseudo-R² = **`r f1(pseudo_r2, 2)`**.
+
+::: notes
+**Tyler.** We check the LINE assumptions on decorrelated residuals,
+which remove the within-patient correlation the model estimates. Linearity:
+the added-variable plot for baseline is a straight line, and the group means
+over time looked linear in weeks. Independence: after decorrelating, residual
+correlations are near zero, so R captured the dependence. Normality: the histogram matches a normal curve, KS p-value
+`r f1(ks_p, 2)`. Equal variance: no fan in fitted vs. residuals. The model
+explains about `r round(100 * pseudo_r2)` percent of the variation in vision,
+so inference is trustworthy. RJ will present what it tells us.
+:::
+
+## Modeling
+
+### Fitted estimates
+
+```{r coef-tab}
+lab <- c("β₀ Intercept", "β₁ Baseline", "β₂ Week (placebo slope)",
+         "β₃ Treatment", "β₄ Week × Treatment")
+tibble(Term = lab,
+       Estimate = f1(b, 3),
+       `95% CI` = paste0("(", f1(ci[, 1], 3), ", ", f1(ci[, 2], 3), ")"),
+       p = map_chr(tt[, "p-value"], pv)) %>%
+  kable(align = "lccc")
+```
+
+<br>
+
+- Each baseline letter → **`r f1(b["Baseline"], 2)`** letters later
+- Placebo loses **`r f1(-b["Time"], 2)` letters/week** (≈ `r f1(-52 * b["Time"])` per year)
+- No treatment gap at the start ($\beta_3$ p `r pv(p_trt)`) ✔ randomization
+- Interferon-α changes the slope by **+`r f1(b["Time:Trt"], 2)` letters/week** (p `r pv(p_int)`)
+
+::: notes
+**RJ.** Here are the estimates. Holding everything else fixed, each extra
+letter at baseline predicts about `r f1(b["Baseline"], 2)` more letters at
+follow-up. Placebo patients lose about a third of a letter per week, about
+`r f1(-52 * b["Time"])` letters over a year. The treatment main effect is
+not significant, which is what randomization should give us: no difference
+at the start. The interaction is positive and significant: interferon
+flattens the decline.
+:::
+
+## Results
+
+### Stop vision loss? **No, but it slows it**
+
+```{r q3-plot}
+#| fig-width: 12
+#| fig-height: 4.6
+nd <- expand_grid(Time = 0:52, Trt = 0:1) %>%
+  mutate(Baseline = mean(armd$Baseline),
+         Group = factor(Trt, 0:1, levels(armd$Group)))
+X <- model.matrix(~ Baseline + Time * Trt, nd)
+nd <- nd %>% mutate(fit = drop(X %*% b),
+                    se = sqrt(rowSums((X %*% vcov(mod)) * X)))
+obs <- armd %>% group_by(Group, Time) %>%
+  summarise(Vision = mean(Vision - Baseline) + mean(armd$Baseline),
+            .groups = "drop")
+
+ggplot(nd, aes(Time, fit, colour = Group, fill = Group)) +
+  geom_ribbon(aes(ymin = fit - 1.96 * se, ymax = fit + 1.96 * se),
+              alpha = 0.15, colour = NA) +
+  geom_line(linewidth = 1.4) +
+  geom_point(data = obs, aes(y = Vision), size = 3) +
+  scale_colour_manual(values = cols, aesthetics = c("colour", "fill")) +
+  scale_x_continuous(breaks = c(0, weeks)) +
+  labs(x = "Week", y = "Predicted vision (letters)", colour = NULL, fill = NULL,
+       caption = "Lines: model at average baseline, 95% CI. Points: observed group means.")
+```
+
+| | Slope (letters/week) | 95% CI |
+|:--|:--:|:--:|
+| Placebo, $\beta_2$ | `r f1(b["Time"], 3)` | (`r f1(ci["Time", 1], 3)`, `r f1(ci["Time", 2], 3)`) |
+| Interferon-α, $\beta_2 + \beta_4$ | `r f1(gl_ci["trt_slope", "Estimate"], 3)` | (`r f1(gl_ci["trt_slope", "lwr"], 3)`, `r f1(gl_ci["trt_slope", "upr"], 3)`) |
+
+::: notes
+**RJ.** To answer whether interferon stops vision loss, we test whether the
+treated slope, beta-two plus beta-four, is zero. It is
+`r f1(gl_ci["trt_slope", "Estimate"], 2)` letters per week, and the confidence
+interval is entirely below zero (p `r pv(gl_p["trt_slope"])`), so treated
+patients still lose vision. But they lose it about `r round(pct_slower)`
+percent more slowly: `r f1(b["Time:Trt"], 2)` letters per week less, or
+about `r f1(52 * b["Time:Trt"])` letters saved over a year.
+:::
+
+## Results
+
+### Is vision better at week 52? **Yes**
+
+:::: {.columns}
+::: {.column width="55%"}
+$$
+H_0:\ \beta_3 + 52\,\beta_4 = 0
+$$
+
+Holding baseline fixed, interferon-α patients read
+
+### `r f1(gl_ci["wk52", "Estimate"])` more letters
+
+95% CI (`r f1(gl_ci["wk52", "lwr"])`, `r f1(gl_ci["wk52", "upr"])`), p `r pv(gl_p["wk52"])`
+
+≈ `r f1(gl_ci["wk52", "Estimate"] / 5)` lines of vision
+:::
+::: {.column width="45%"}
+```{r q4-plot}
+#| fig-width: 5.5
+#| fig-height: 5
+wk52 <- nd %>% filter(Time == 52)
+ggplot(wk52, aes(Group, fit, colour = Group)) +
+  geom_pointrange(aes(ymin = fit - 1.96 * se, ymax = fit + 1.96 * se),
+                  linewidth = 1.4, size = 1.2) +
+  scale_colour_manual(values = cols, guide = "none") +
+  labs(x = NULL, y = "Predicted vision at week 52",
+       caption = "At average baseline, 95% CI")
+```
+:::
+::::
+
+::: notes
+**RJ.** For the last question, the week-52 difference between groups at the
+same baseline is beta-three plus 52 times beta-four. That's
+`r f1(gl_ci["wk52", "Estimate"])` letters, with a confidence interval from
+`r f1(gl_ci["wk52", "lwr"])` to `r f1(gl_ci["wk52", "upr"])` and p-value
+`r pv(gl_p["wk52"])`. So yes, after controlling for baseline, treated patients
+see significantly better at one year, by about
+`r f1(gl_ci["wk52", "Estimate"] / 5)` lines on the chart.
+:::
+
+## Takeaways
+
+1. **EDA:** both groups decline; placebo declines faster
+2. **Model:** MVN regression with baseline and week × treatment,
+   block-diagonal correlation within patient. Assumptions check out.
+3. **Stop loss?** No. Treated patients still lose
+   `r f1(-gl_ci["trt_slope", "Estimate"], 2)` letters/week, but that is
+   **`r round(pct_slower)`% slower** than placebo.
+4. **Week 52:** **+`r f1(gl_ci["wk52", "Estimate"])` letters** on interferon-α (p `r pv(gl_p["wk52"])`)
+
+**Caveats:** 50 patients (only `r n_trt` treated); straight-line trend only checked within 52 weeks.
+
+::: notes
+**All / Bracken.** To sum up: interferon-alpha doesn't stop macular
+degeneration, but it cuts the rate of vision loss by about
+`r round(pct_slower)` percent, and by
+one year treated patients read about `r f1(gl_ci["wk52", "Estimate"])` more letters. The main caveats
+are the small sample, especially the treated group, and that we shouldn't
+extrapolate the linear trend past a year. Thanks for watching.
+:::
